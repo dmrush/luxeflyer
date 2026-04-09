@@ -1,0 +1,240 @@
+"use client";
+
+import { useState } from "react";
+import { useForm, useFieldArray } from "react-hook-form";
+import { zodResolver } from "@hookform/resolvers/zod";
+import * as z from "zod";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { Label } from "@/components/ui/label";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { createClient } from "@/lib/supabase/client";
+import { toast } from "sonner";
+import { Plus, Trash2, Loader2, Sparkles } from "lucide-react";
+
+const configSchema = z.object({
+  key: z.string().min(1, "Key is required"),
+  label: z.string().min(1, "Label is required"),
+  type: z.enum(["text", "textarea", "number", "email", "image"]),
+});
+
+const formSchema = z.object({
+  title: z.string().min(1, "Title is required"),
+  category: z.string().min(1, "Category is required"),
+  master_json: z.string().refine((val) => {
+    try {
+      JSON.parse(val);
+      return true;
+    } catch {
+      return false;
+    }
+  }, "Must be valid JSON"),
+  config: z.array(configSchema).min(1, "At least one config field is required"),
+  thumbnail: z.any().refine((files) => files?.length === 1, "Template image is required"),
+});
+
+type FormValues = z.infer<typeof formSchema>;
+
+export function TemplateForm() {
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isGeneratingJson, setIsGeneratingJson] = useState(false);
+  const supabase = createClient();
+
+  const {
+    register,
+    control,
+    handleSubmit,
+    reset,
+    getValues,
+    setValue,
+    formState: { errors },
+  } = useForm<FormValues>({
+    resolver: zodResolver(formSchema),
+    defaultValues: {
+      title: "",
+      category: "",
+      master_json: "{\n  \"prompt\": \"A professional flyer for {{name}}\"\n}",
+      config: [{ key: "name", label: "Full Name", type: "text" }],
+    },
+  });
+
+  const { fields, append, remove } = useFieldArray({
+    name: "config",
+    control,
+  });
+
+  const handleGenerateJson = async () => {
+    const files = getValues("thumbnail");
+    if (!files || files.length === 0) {
+      toast.error("Please select a template image first");
+      return;
+    }
+    setIsGeneratingJson(true);
+    try {
+      const formData = new FormData();
+      formData.append("image", files[0]);
+      
+      const res = await fetch("/api/admin/generate-json", {
+        method: "POST",
+        body: formData,
+      });
+      
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error);
+      
+      // format json to be readable
+      let parsed = JSON.parse(data.json);
+      setValue("master_json", JSON.stringify(parsed, null, 2), { shouldValidate: true });
+      toast.success("JSON generated successfully!");
+    } catch (err: any) {
+      toast.error(err.message || "Failed to generate JSON");
+    } finally {
+      setIsGeneratingJson(false);
+    }
+  };
+
+  const onSubmit = async (data: FormValues) => {
+    setIsSubmitting(true);
+    try {
+      let publicUrl = "";
+
+      // Only upload if a file was provided
+      if (data.thumbnail && data.thumbnail.length > 0) {
+        const file = data.thumbnail[0];
+        const fileExt = file.name.split(".").pop();
+        const fileName = `${Math.random()}.${fileExt}`;
+        const filePath = `${fileName}`;
+
+        // 1. Upload thumbnail
+        const { error: uploadError } = await supabase.storage
+          .from("templates")
+          .upload(filePath, file);
+
+        if (uploadError) throw uploadError;
+
+        const { data: publicUrlData } = supabase.storage
+          .from("templates")
+          .getPublicUrl(filePath);
+        
+        publicUrl = publicUrlData.publicUrl;
+      }
+
+      // 2. Insert into templates table
+      const { error: dbError } = await supabase.from("templates").insert({
+        title: data.title,
+        category: data.category,
+        thumbnail_url: publicUrl,
+        master_json: JSON.parse(data.master_json),
+        config: data.config,
+      });
+
+      if (dbError) throw dbError;
+
+      toast.success("Template created successfully!");
+      reset();
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : "Something went wrong";
+      toast.error(message);
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  return (
+    <Card className="max-w-4xl mx-auto">
+      <CardHeader>
+        <CardTitle>Create New Template</CardTitle>
+      </CardHeader>
+      <CardContent>
+        <form onSubmit={handleSubmit(onSubmit)} className="space-y-8">
+          <div className="grid grid-cols-2 gap-4">
+            <div className="space-y-2">
+              <Label htmlFor="title">Title</Label>
+              <Input id="title" {...register("title")} placeholder="E.g., Corporate Event" />
+              {errors.title && <p className="text-sm text-red-500">{errors.title.message}</p>}
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="category">Category</Label>
+              <Input id="category" {...register("category")} placeholder="E.g., Business" />
+              {errors.category && <p className="text-sm text-red-500">{errors.category.message}</p>}
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <Label htmlFor="thumbnail">Template Image</Label>
+            <Input id="thumbnail" type="file" accept="image/*" {...register("thumbnail")} />
+            {errors.thumbnail && <p className="text-sm text-red-500">{errors.thumbnail?.message?.toString()}</p>}
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <Label htmlFor="master_json">Master JSON (Gemini Prompt)</Label>
+              <Button type="button" variant="secondary" size="sm" onClick={handleGenerateJson} disabled={isGeneratingJson}>
+                {isGeneratingJson ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <Sparkles className="w-4 h-4 mr-2" />}
+                Auto-Generate from Image
+              </Button>
+            </div>
+            <p className="text-sm text-muted-foreground mb-2">Use {'{{tags}}'} for dynamic values. Must be valid JSON.</p>
+            <Textarea
+              id="master_json"
+              {...register("master_json")}
+              className="font-mono h-48"
+            />
+            {errors.master_json && <p className="text-sm text-red-500">{errors.master_json.message}</p>}
+          </div>
+
+          <div className="space-y-4">
+            <div className="flex items-center justify-between">
+              <Label>Dynamic Fields Configuration</Label>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => append({ key: "", label: "", type: "text" })}
+              >
+                <Plus className="w-4 h-4 mr-2" /> Add Field
+              </Button>
+            </div>
+            {errors.config && <p className="text-sm text-red-500">{errors.config.message}</p>}
+
+            <div className="space-y-4">
+              {fields.map((field, index) => (
+                <div key={field.id} className="flex gap-4 items-start">
+                  <div className="flex-1 space-y-2">
+                    <Input {...register(`config.${index}.key`)} placeholder="Key (e.g., name)" />
+                    {errors.config?.[index]?.key && <p className="text-sm text-red-500">{errors.config[index].key?.message}</p>}
+                  </div>
+                  <div className="flex-1 space-y-2">
+                    <Input {...register(`config.${index}.label`)} placeholder="Label (e.g., Full Name)" />
+                    {errors.config?.[index]?.label && <p className="text-sm text-red-500">{errors.config[index].label?.message}</p>}
+                  </div>
+                  <div className="flex-1 space-y-2">
+                    <select
+                      {...register(`config.${index}.type`)}
+                      className="flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <option value="text">Text</option>
+                      <option value="textarea">Textarea</option>
+                      <option value="number">Number</option>
+                      <option value="email">Email</option>
+                      <option value="image">Image</option>
+                    </select>
+                  </div>
+                  <Button type="button" variant="destructive" size="icon" onClick={() => remove(index)}>
+                    <Trash2 className="w-4 h-4" />
+                  </Button>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <Button type="submit" disabled={isSubmitting} className="w-full">
+            {isSubmitting ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : null}
+            Save Template
+          </Button>
+        </form>
+      </CardContent>
+    </Card>
+  );
+}
